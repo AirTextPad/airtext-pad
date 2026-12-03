@@ -1,4 +1,4 @@
-const CACHE_NAME = 'airtextpad-v1.0.1';
+const CACHE_NAME = 'airtextpad-v1.1.0-m0';
 const APP_SHELL = [
     '/',
     '/index.html',

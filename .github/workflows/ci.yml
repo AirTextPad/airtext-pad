@@ -1,0 +1,25 @@
+name: M0 Security and Reliability Checks
+
+on:
+  push:
+    branches:
+      - m0/security-reliability-early-access
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check syntax and run regression tests
+        run: npm run check

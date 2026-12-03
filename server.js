@@ -12,10 +12,15 @@ const { SocketAccessRegistry } = require('./lib/socket-access');
 const { loadJsonArraySync, writeFileAtomically, writeEnvValuesSync } = require('./lib/storage');
 const { createNoteId, sanitizeNotePayload, normalizeNoteList } = require('./lib/notes');
 const { validateHostSettings } = require('./lib/host-settings');
+const { isAllowedSocketOrigin } = require('./lib/origin');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { maxHttpBufferSize: 1_000_000, perMessageDeflate: false });
+const io = new Server(server, {
+    maxHttpBufferSize: 1_000_000,
+    perMessageDeflate: false,
+    allowRequest: (request, callback) => callback(null, isAllowedSocketOrigin(request))
+});
 const socketAccess = new SocketAccessRegistry();
 const NETWORK_POLL_MS = 4000;
 const DEFAULT_PORT = 3000;
@@ -264,6 +269,10 @@ io.on('connection', async (socket) => {
         const stateKey = getAuthStateKey(socket);
         const now = Date.now();
         const authState = authAttemptState.get(stateKey) || { attempts: 0, lockUntil: 0, updatedAt: now };
+        if (!authAttemptState.has(stateKey) && authAttemptState.size >= 5000) {
+            const oldest = authAttemptState.keys().next().value;
+            if (oldest !== undefined) authAttemptState.delete(oldest);
+        }
         if (authState.lockUntil > now) {
             socket.emit('auth-failed', {
                 message: `Too many attempts. Retry in ${Math.ceil((authState.lockUntil - now) / 1000)}s.`

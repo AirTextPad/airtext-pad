@@ -79,7 +79,6 @@
     };
 
     const TITLE_LIMIT = Number(els.editTitle.getAttribute('maxlength')) || 15;
-    const AUTH_CACHE_KEY = 'atp_passcode_cache';
     const THEME_STORAGE_KEY = 'atp_theme';
     const LICENSE_STORAGE_KEY = 'atp_license_state';
 
@@ -216,7 +215,7 @@
     }
 
     function normalizePasscode(value) {
-        return text(value).replace(/\D+/g, '');
+        return text(value).replace(/\D+/g, '').slice(0, 32);
     }
 
     function enforceNumericPasscodeInput(inputEl) {
@@ -484,12 +483,6 @@
         els.authError.hidden = true;
         els.authModal.hidden = !required;
         els.authModal.setAttribute('aria-hidden', required ? 'false' : 'true');
-        if (required) {
-            const cached = sessionStorage.getItem(AUTH_CACHE_KEY) || '';
-            if (/^\d{4,}$/.test(cached)) {
-                socket.emit('auth-passcode', cached);
-            }
-        }
         if (required) {
             requestAnimationFrame(() => els.authInput.focus());
         } else {
@@ -984,7 +977,7 @@
         els.checkUpdateBtn?.addEventListener('click', checkForUpdate);
         els.copyAppInfoBtn?.addEventListener('click', () => {
             const info = [
-                `AirTextPad Pro ${els.appVersion?.textContent || '1.0.0'}`,
+                `AirTextPad ${els.appVersion?.textContent || '1.0.0'}`,
                 `Active URL: ${els.hostUrl?.textContent || 'Detecting...'}`
             ].join('\n');
             copyText(info, 'App info copied');
@@ -1193,15 +1186,12 @@
 
     socket.on('auth-success', () => {
         state.isAuthorized = true;
-        const current = normalizePasscode(els.authInput.value);
-        if (/^\d{4,}$/.test(current)) sessionStorage.setItem(AUTH_CACHE_KEY, current);
         setAuthGate(false);
         notify('Access unlocked');
     });
 
     socket.on('auth-failed', (data) => {
         state.isAuthorized = false;
-        sessionStorage.removeItem(AUTH_CACHE_KEY);
         els.authError.hidden = false;
         els.authInput.select();
         keepEditorUnlocked();
@@ -1210,6 +1200,7 @@
 
     socket.on('init-data', (data) => {
         state.notes = Array.isArray(data.notes) ? data.notes : [];
+        if (data.storageReadOnly) notify('Notes storage is read-only. Restore a valid backup to re-enable saving.');
         state.lastLiveRevision = Number(data.liveRevision || 0);
         if (els.appVersion && data.appVersion) els.appVersion.textContent = text(data.appVersion);
         state.hostPasscode = text(data.hostPasscode || '');

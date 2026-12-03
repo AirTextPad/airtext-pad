@@ -8,10 +8,15 @@ const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
 const packageMeta = require('./package.json');
+const { SocketAccessRegistry } = require('./lib/socket-access');
+const { loadJsonArraySync, writeFileAtomically, writeEnvValuesSync } = require('./lib/storage');
+const { createNoteId, sanitizeNotePayload, normalizeNoteList } = require('./lib/notes');
+const { validateHostSettings } = require('./lib/host-settings');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
+const io = new Server(server, { maxHttpBufferSize: 1_000_000, perMessageDeflate: false });
+const socketAccess = new SocketAccessRegistry();
 const NETWORK_POLL_MS = 4000;
 const DEFAULT_PORT = 3000;
 const AUTH_MAX_ATTEMPTS = 5;
@@ -21,6 +26,8 @@ const MAX_LIVE_TEXT = 20000;
 const MAX_NOTE_TITLE = 60;
 const MAX_NOTE_CONTENT = 50000;
 const MAX_IMPORT_NOTES = 1000;
+const MAX_TOTAL_NOTE_CHARS = 2_000_000;
+const MAX_IMPORT_PAYLOAD_BYTES = 750_000;
 const LIVE_MIN_INTERVAL_MS = 40;
 const authAttemptState = new Map();
 
@@ -73,7 +80,12 @@ let port = preferredPort;
 let portFallbackActive = false;
 let listenAttempt = 0;
 
+app.disable('x-powered-by');
 app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
@@ -84,26 +96,38 @@ app.use(express.static(path.join(__dirname, 'public')));
 let currentText = "";
 let liveRevision = 0;
 let notes = [];
+let storageHealthy = true;
 let saveWriteChain = Promise.resolve();
 
-if (fs.existsSync(DATA_FILE)) {
-    try { notes = JSON.parse(fs.readFileSync(DATA_FILE)); } catch (e) { notes = []; }
+try {
+    notes = loadJsonArraySync(DATA_FILE);
+    if (!notes.every((note) => note && typeof note === 'object' && !Array.isArray(note)
+        && typeof note.id === 'string' && typeof note.title === 'string'
+        && typeof note.content === 'string' && typeof note.date === 'string')) {
+        throw new TypeError('Stored notes contain an invalid record.');
+    }
+} catch (error) {
+    storageHealthy = false;
+    notes = [];
+    logWarn('notes_read_failed_read_only', { error: String(error?.message || error) });
 }
 
-function saveToFile() {
+function saveToFile({ allowRecovery = false } = {}) {
+    if (!storageHealthy && !allowRecovery) {
+        return Promise.reject(new Error('Notes storage is read-only until a valid backup is restored.'));
+    }
     const payload = JSON.stringify(notes, null, 2);
-    const writeTask = saveWriteChain.then(() => fs.promises.writeFile(DATA_FILE, payload));
+    const writeTask = saveWriteChain.then(() => writeFileAtomically(DATA_FILE, payload));
     saveWriteChain = writeTask.catch((err) => logWarn('notes_write_failed', { error: String(err?.message || err) }));
-    return writeTask;
+    return writeTask.then(() => { storageHealthy = true; });
+}
+
+function getTotalNoteChars(list) {
+    return list.reduce((total, note) => total + String(note.title || '').length + String(note.content || '').length, 0);
 }
 
 function generatePasscode() {
     return String(crypto.randomInt(100000, 1000000));
-}
-
-function createNoteId() {
-    if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
-    return `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
 }
 
 function emitAck(ack, payload) {
@@ -115,33 +139,14 @@ function emitWriteError(ack) {
 }
 
 function normalizePasscode(value, fallback = '') {
-    const numeric = String(value || '').replace(/\D+/g, '');
-    return /^\d{4,}$/.test(numeric) ? numeric : fallback;
+    const passcode = String(value ?? '');
+    return /^\d{4,32}$/.test(passcode) ? passcode : fallback;
 }
 
 function sanitizeLiveText(value) {
     if (typeof value === 'string') return value.slice(0, MAX_LIVE_TEXT);
     if (typeof value === 'number' || typeof value === 'boolean') return String(value).slice(0, MAX_LIVE_TEXT);
     return '';
-}
-
-function sanitizeNotePayload(payload = {}) {
-    const title = String(payload.title ?? '').trim().slice(0, MAX_NOTE_TITLE) || 'Untitled Note';
-    const content = String(payload.content ?? '').slice(0, MAX_NOTE_CONTENT);
-    return { title, content };
-}
-
-function normalizeNoteList(value) {
-    const source = Array.isArray(value) ? value : [];
-    return source.slice(0, MAX_IMPORT_NOTES).map((item) => {
-        const safe = sanitizeNotePayload(item);
-        return {
-            id: item?.id ? String(item.id) : createNoteId(),
-            title: safe.title,
-            content: safe.content,
-            date: String(item?.date || new Date().toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }))
-        };
-    });
 }
 
 function getAuthStateKey(socket) {
@@ -163,22 +168,7 @@ function cleanExpiredAuthAttempts() {
 
 function writeEnvValue(key, value) {
     try {
-        let lines = [];
-        if (fs.existsSync(ENV_FILE)) {
-            lines = fs.readFileSync(ENV_FILE, 'utf8').split(/\r?\n/);
-        }
-        let found = false;
-        lines = lines.map((line) => {
-            if (!line.trim() || line.trim().startsWith('#')) return line;
-            const [existingKey] = line.split('=');
-            if (existingKey === key) {
-                found = true;
-                return `${key}=${value}`;
-            }
-            return line;
-        });
-        if (!found) lines.push(`${key}=${value}`);
-        fs.writeFileSync(ENV_FILE, `${lines.filter((line) => line !== undefined).join('\n').trim()}\n`);
+        writeEnvValuesSync(ENV_FILE, { [key]: value });
         return true;
     } catch (error) {
         logWarn('env_write_failed', { key, error: String(error?.message || error) });
@@ -233,7 +223,7 @@ async function buildNetworkPayload() {
 
 async function broadcastNetworkState() {
     const payload = await buildNetworkPayload();
-    io.emit('network-updated', payload);
+    socketAccess.broadcast('network-updated', payload);
 }
 
 io.on('connection', async (socket) => {
@@ -255,10 +245,12 @@ io.on('connection', async (socket) => {
             hostPasscode: isLocalClient ? (accessPasscode || '') : '',
             preferredPort,
             autoShowQr,
-            requireRemoteAuth
+            requireRemoteAuth,
+            storageReadOnly: !storageHealthy
         });
     };
-    socket.emit('network-updated', await buildNetworkPayload());
+    socketAccess.register(socket, { isLocalClient, authorized: isAuthorized, initialize: emitInitData });
+    if (isAuthorized) socket.emit('network-updated', await buildNetworkPayload());
     logInfo('client_connected', { id: socket.id, address: clientAddress });
 
     socket.emit('auth-required', { required: !isAuthorized });
@@ -278,10 +270,11 @@ io.on('connection', async (socket) => {
             });
             return;
         }
-        const submitted = String(value || '').replace(/\D+/g, '');
-        if (!isRemoteAuthEnabled() || submitted === accessPasscode) {
+        const submitted = typeof value === 'string' ? value : String(value ?? '');
+        if (!isRemoteAuthEnabled() || (/^\d{4,32}$/.test(submitted) && submitted === accessPasscode)) {
             authAttemptState.delete(stateKey);
             isAuthorized = true;
+            socketAccess.authorize(socket, true);
             socket.emit('auth-success');
             await emitInitData();
             return;
@@ -302,7 +295,7 @@ io.on('connection', async (socket) => {
     });
 
     const requireAuth = (handler) => (...args) => {
-        if (!isAuthorized) {
+        if (!socketAccess.isAuthorized(socket)) {
             socket.emit('auth-required', { required: true });
             return;
         }
@@ -337,19 +330,23 @@ io.on('connection', async (socket) => {
         }
         currentText = nextText;
         liveRevision += 1;
-        socket.broadcast.emit('sync-live', { text: nextText, rev: liveRevision });
+        socketAccess.broadcast('sync-live', { text: nextText, rev: liveRevision }, socket);
         if (typeof ack === 'function') ack({ ok: true, rev: liveRevision });
         logInfo('live_update', { id: socket.id, rev: liveRevision, payloadSize: nextText.length });
     }));
 
     socket.on('save-note', requireAuth(async (d, ack) => {
         const safe = sanitizeNotePayload(d);
+        if (notes.length >= MAX_IMPORT_NOTES || getTotalNoteChars(notes) + safe.title.length + safe.content.length > MAX_TOTAL_NOTE_CHARS) {
+            emitAck(ack, { ok: false, message: 'Notes storage limit reached. Remove or export notes before adding more.' });
+            return;
+        }
         const newId = createNoteId();
         const n = { id: newId, title: safe.title, content: safe.content, date: new Date().toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) };
         try {
             notes.unshift(n);
             await saveToFile();
-            io.emit('note-created', n);
+            socketAccess.broadcast('note-created', n);
             socket.emit('note-saved-id', newId);
             emitAck(ack, { ok: true, id: newId });
         } catch (error) {
@@ -360,14 +357,20 @@ io.on('connection', async (socket) => {
 
     socket.on('edit-note', requireAuth(async (d, ack) => {
         const safe = sanitizeNotePayload(d);
-        const i = notes.findIndex(x => String(x.id) === String(d.id));
+        const noteId = d && typeof d === 'object' ? d.id : undefined;
+        const i = notes.findIndex(x => String(x.id) === String(noteId));
         if (i !== -1) {
             const previous = { ...notes[i] };
+            const currentTotal = getTotalNoteChars(notes) - String(previous.title || '').length - String(previous.content || '').length;
+            if (currentTotal + safe.title.length + safe.content.length > MAX_TOTAL_NOTE_CHARS) {
+                emitAck(ack, { ok: false, message: 'Notes storage limit reached.' });
+                return;
+            }
             notes[i].title = safe.title;
             notes[i].content = safe.content;
             try {
                 await saveToFile();
-                io.emit('note-updated', notes[i]);
+                socketAccess.broadcast('note-updated', notes[i]);
                 emitAck(ack, { ok: true, id: notes[i].id });
             } catch (error) {
                 notes[i] = previous;
@@ -384,7 +387,7 @@ io.on('connection', async (socket) => {
         notes = notes.filter(x => String(x.id) !== targetId);
         try {
             await saveToFile();
-            io.emit('note-deleted', { id: targetId });
+            socketAccess.broadcast('note-deleted', { id: targetId });
             emitAck(ack, { ok: true, id: targetId });
         } catch (error) {
             notes = previousNotes;
@@ -393,7 +396,13 @@ io.on('connection', async (socket) => {
     }));
 
     socket.on('import-notes', requireAuth(async (payload, ack) => {
-        const incomingNotes = normalizeNoteList(payload?.notes);
+        let payloadBytes = 0;
+        try { payloadBytes = Buffer.byteLength(JSON.stringify(payload ?? {}), 'utf8'); } catch (_) { payloadBytes = MAX_IMPORT_PAYLOAD_BYTES + 1; }
+        if (payloadBytes > MAX_IMPORT_PAYLOAD_BYTES || !Array.isArray(payload?.notes) || payload.notes.length > MAX_IMPORT_NOTES) {
+            emitAck(ack, { ok: false, message: 'Import file is too large or contains too many notes.' });
+            return;
+        }
+        const incomingNotes = normalizeNoteList(payload.notes);
         if (!incomingNotes.length) {
             emitAck(ack, { ok: false, message: 'No valid notes found in import file.' });
             return;
@@ -401,6 +410,10 @@ io.on('connection', async (socket) => {
 
         const previousNotes = notes;
         const mode = payload?.mode === 'replace' ? 'replace' : 'merge';
+        if (getTotalNoteChars(incomingNotes) > MAX_TOTAL_NOTE_CHARS) {
+            emitAck(ack, { ok: false, message: 'Imported notes exceed the total storage limit.' });
+            return;
+        }
         if (mode === 'replace') {
             notes = incomingNotes;
         } else {
@@ -412,9 +425,15 @@ io.on('connection', async (socket) => {
             notes = [...uniqueIncoming, ...notes].slice(0, MAX_IMPORT_NOTES);
         }
 
+        if (getTotalNoteChars(notes) > MAX_TOTAL_NOTE_CHARS) {
+            notes = previousNotes;
+            emitAck(ack, { ok: false, message: 'Combined notes exceed the total storage limit.' });
+            return;
+        }
+
         try {
-            await saveToFile();
-            io.emit('notes-updated', notes);
+            await saveToFile({ allowRecovery: mode === 'replace' });
+            socketAccess.broadcast('notes-updated', notes);
             emitAck(ack, { ok: true, imported: incomingNotes.length, total: notes.length });
         } catch (error) {
             notes = previousNotes;
@@ -430,44 +449,48 @@ io.on('connection', async (socket) => {
             });
             return;
         }
-        const nextPasscode = String(payload?.passcode ?? '').replace(/\D+/g, '');
-        const nextPreferredPort = normalizePort(payload?.port, preferredPort);
-        const nextAutoShowQr = Boolean(payload?.autoShowQr);
-        const nextRequireRemoteAuth = Boolean(payload?.requireRemoteAuth);
-        const portUpdated = nextPreferredPort !== preferredPort;
-
-        if (nextRequireRemoteAuth && !nextPasscode) {
-            socket.emit('host-settings-updated', {
-                success: false,
-                message: 'Passcode is required when remote password protection is ON.'
-            });
+        let settings;
+        try {
+            settings = validateHostSettings(payload);
+        } catch (error) {
+            socket.emit('host-settings-updated', { success: false, message: error.message });
             return;
         }
 
-        if (nextPasscode && !/^\d{4,}$/.test(nextPasscode)) {
+        const nextPasscode = settings.passcode;
+        const nextPreferredPort = normalizePort(settings.port, preferredPort);
+        const nextAutoShowQr = settings.autoShowQr;
+        const nextRequireRemoteAuth = settings.requireRemoteAuth;
+        const portUpdated = nextPreferredPort !== preferredPort;
+
+        try {
+            writeEnvValuesSync(ENV_FILE, {
+                PORT: String(nextPreferredPort),
+                ACCESS_PASSWORD: nextPasscode,
+                AUTO_SHOW_QR: String(nextAutoShowQr),
+                REQUIRE_REMOTE_AUTH: String(nextRequireRemoteAuth)
+            });
+        } catch (error) {
+            logWarn('host_settings_write_failed', { error: String(error?.message || error) });
             socket.emit('host-settings-updated', {
                 success: false,
-                message: 'Passcode must be numeric and at least 4 digits.'
+                message: 'Unable to save host settings. No settings were changed.'
             });
             return;
         }
 
         preferredPort = nextPreferredPort;
-        writeEnvValue('PORT', String(nextPreferredPort));
-
         accessPasscode = nextPasscode;
         autoShowQr = nextAutoShowQr;
         requireRemoteAuth = nextRequireRemoteAuth;
-        writeEnvValue('ACCESS_PASSWORD', nextPasscode);
-        writeEnvValue('AUTO_SHOW_QR', String(nextAutoShowQr));
-        writeEnvValue('REQUIRE_REMOTE_AUTH', String(nextRequireRemoteAuth));
-
+        await socketAccess.enforceRemoteAuthentication(nextRequireRemoteAuth && Boolean(nextPasscode));
         await emitInitData();
         await broadcastNetworkState();
         socket.emit('host-settings-updated', { success: true, portUpdated });
     }));
 
     socket.on('disconnect', () => {
+        socketAccess.remove(socket);
         logInfo('client_disconnected', { id: socket.id, address: clientAddress });
     });
 });

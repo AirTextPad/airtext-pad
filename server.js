@@ -391,7 +391,11 @@ io.on('connection', async (socket) => {
     }));
 
     socket.on('delete-note', requireAuth(async (id, ack) => {
-        const targetId = String(id);
+        const targetId = String(id ?? '');
+        if (!notes.some((note) => String(note.id) === targetId)) {
+            emitAck(ack, { ok: false, message: 'Note not found.' });
+            return;
+        }
         const previousNotes = notes;
         notes = notes.filter(x => String(x.id) !== targetId);
         try {

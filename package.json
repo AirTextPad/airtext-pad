@@ -9,12 +9,15 @@
     "start": "electron .",
     "dist": "npm run dist:unsigned",
     "dist:unsigned": "set ELECTRON_BUILDER_CACHE=.build-cache&& set ELECTRON_CACHE=.build-cache\\electron&& set CSC_IDENTITY_AUTO_DISCOVERY=false&& electron-builder",
-    "dist:signed": "set ELECTRON_BUILDER_CACHE=.build-cache&& set ELECTRON_CACHE=.build-cache\\electron&& electron-builder -c.win.signAndEditExecutable=true"
+    "dist:signed": "set ELECTRON_BUILDER_CACHE=.build-cache&& set ELECTRON_CACHE=.build-cache\\electron&& electron-builder -c.win.signAndEditExecutable=true",
+    "test": "node --test",
+    "check:syntax": "node --check main.js && node --check server.js && node --check public/js/app.js && node --check public/service-worker.js && node --check lib/socket-access.js && node --check lib/storage.js && node --check lib/notes.js && node --check lib/host-settings.js && node --check lib/origin.js",
+    "check": "npm run check:syntax && npm test"
   },
   "build": {
     "appId": "com.airtextpad.app",
     "productName": "AirTextPad",
-	"artifactName": "AirTextPadSetup.${ext}",
+    "artifactName": "AirTextPadSetup.${ext}",
     "icon": "public/icon.ico",
     "asar": true,
     "asarUnpack": [
@@ -26,6 +29,7 @@
     "files": [
       "main.js",
       "server.js",
+      "lib/**/*",
       "public/**/*",
       "package.json",
       "!*.env",
